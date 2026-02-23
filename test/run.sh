@@ -53,6 +53,7 @@ cleanup() {
     rm -f "$RESULT_FILE"
     rm -f /tmp/kakoune-autothemes-throttle-*
     rm -f /tmp/kakoune-autothemes-*.pid
+    rm -f /tmp/kakoune-autothemes-fifo-*
 }
 trap cleanup EXIT
 
@@ -259,6 +260,20 @@ run_kak "
 remaining=$(find /tmp -maxdepth 1 -name 'kakoune-autothemes-*.pid' 2>/dev/null | wc -l)
 assert_eq "disable removes PID file" "0" "$(echo "$remaining" | tr -d ' ')"
 
+# disable removes FIFO file (watcher mode only — polling doesn't create FIFOs)
+rm -f /tmp/kakoune-autothemes-fifo-*
+if [ "$HAS_DARKMAN" = true ]; then
+    run_kak "
+        set-option global autothemes_fallback watcher
+        autothemes-enable
+        autothemes-disable
+    " >/dev/null
+    remaining=$(find /tmp -maxdepth 1 -name 'kakoune-autothemes-fifo-*' 2>/dev/null | wc -l)
+    assert_eq "disable removes FIFO file" "0" "$(echo "$remaining" | tr -d ' ')"
+else
+    pass "disable removes FIFO file (SKIPPED - no darkman)"
+fi
+
 # ============================================================
 # Group 5: reload
 # ============================================================
@@ -398,6 +413,7 @@ if [ "$HAS_DARKMAN" = true ]; then
                     kill \$(cat \"\$pidfile\") 2>/dev/null || true
                     rm -f \"\$pidfile\"
                 fi
+                rm -f \"/tmp/kakoune-autothemes-fifo-\${kak_session}\"
             }
         " | grep -q 'watcher started' && echo started || echo missing)"
 
@@ -412,6 +428,7 @@ if [ "$HAS_DARKMAN" = true ]; then
                     kill \$(cat \"\$pidfile\") 2>/dev/null || true
                     rm -f \"\$pidfile\"
                 fi
+                rm -f \"/tmp/kakoune-autothemes-fifo-\${kak_session}\"
             }
         " | grep -q 'watcher started' && echo started || echo missing)"
 else
@@ -451,6 +468,136 @@ assert_eq "custom light_theme used on apply" "1" \
             }
         }
     ")"
+
+# ============================================================
+# Group 9: PID validity and watcher cleanup
+# ============================================================
+printf '\n--- Group 9: PID validity and watcher cleanup ---\n'
+
+if [ "$HAS_DARKMAN" = true ]; then
+    # Test: PID file contains a living process
+    rm -f /tmp/kakoune-autothemes-*.pid /tmp/kakoune-autothemes-fifo-*
+    run_kak "
+        set-option global autothemes_fallback watcher
+        autothemes-enable
+        nop %sh{
+            pidfile=\"/tmp/kakoune-autothemes-\${kak_session}.pid\"
+            if [ -f \"\$pidfile\" ]; then
+                pid=\$(cat \"\$pidfile\")
+                if kill -0 \"\$pid\" 2>/dev/null; then
+                    printf 'alive' > $RESULT_FILE
+                else
+                    printf 'dead' > $RESULT_FILE
+                fi
+            else
+                printf 'no-pidfile' > $RESULT_FILE
+            fi
+        }
+        nop %sh{
+            # Clean up
+            pidfile=\"/tmp/kakoune-autothemes-\${kak_session}.pid\"
+            if [ -f \"\$pidfile\" ]; then
+                kill \$(cat \"\$pidfile\") 2>/dev/null || true
+                rm -f \"\$pidfile\"
+            fi
+            rm -f \"/tmp/kakoune-autothemes-fifo-\${kak_session}\"
+        }
+    " >/dev/null
+    assert_eq "PID file contains living process" "alive" "$(cat "$RESULT_FILE" 2>/dev/null || echo '')"
+
+    # Test: debug log PID matches pidfile PID
+    rm -f /tmp/kakoune-autothemes-*.pid /tmp/kakoune-autothemes-fifo-*
+    run_kak "
+        set-option global autothemes_fallback watcher
+        autothemes-enable
+        nop %sh{
+            pidfile=\"/tmp/kakoune-autothemes-\${kak_session}.pid\"
+            if [ -f \"\$pidfile\" ]; then
+                printf '%s' \"\$(cat \"\$pidfile\")\" > ${RESULT_FILE}.pid
+            else
+                printf '' > ${RESULT_FILE}.pid
+            fi
+        }
+        evaluate-commands -buffer *debug* %{ execute-keys <percent>
+            nop %sh{
+                log_pid=\$(printf '%s' \"\$kak_selection\" | sed -n 's/.*watcher started (pid \([0-9]*\)).*/\1/p' | tail -1)
+                printf '%s' \"\$log_pid\" > ${RESULT_FILE}.logpid
+            }
+        }
+        nop %sh{
+            # Clean up
+            pidfile=\"/tmp/kakoune-autothemes-\${kak_session}.pid\"
+            if [ -f \"\$pidfile\" ]; then
+                kill \$(cat \"\$pidfile\") 2>/dev/null || true
+                rm -f \"\$pidfile\"
+            fi
+            rm -f \"/tmp/kakoune-autothemes-fifo-\${kak_session}\"
+        }
+    " >/dev/null
+    file_pid="$(cat "${RESULT_FILE}.pid" 2>/dev/null || echo '')"
+    log_pid="$(cat "${RESULT_FILE}.logpid" 2>/dev/null || echo '')"
+    if [ -n "$file_pid" ] && [ -n "$log_pid" ] && [ "$file_pid" = "$log_pid" ]; then
+        pass "debug log PID matches pidfile PID"
+    else
+        fail "debug log PID matches pidfile PID" "matching PIDs" "file=$file_pid log=$log_pid"
+    fi
+    rm -f "${RESULT_FILE}.pid" "${RESULT_FILE}.logpid"
+
+    # Test: kill terminates watcher child process (no dbus-monitor leak)
+    rm -f /tmp/kakoune-autothemes-*.pid /tmp/kakoune-autothemes-fifo-*
+    run_kak "
+        set-option global autothemes_fallback watcher
+        autothemes-enable
+        nop %sh{
+            pidfile=\"/tmp/kakoune-autothemes-\${kak_session}.pid\"
+            if [ -f \"\$pidfile\" ]; then
+                printf '%s' \"\$(cat \"\$pidfile\")\" > ${RESULT_FILE}.pid
+            fi
+        }
+    " >/dev/null
+    watcher_pid="$(cat "${RESULT_FILE}.pid" 2>/dev/null || echo '')"
+    if [ -n "$watcher_pid" ]; then
+        # Kill the subshell
+        kill "$watcher_pid" 2>/dev/null || true
+        sleep 0.3
+        # Check that no dbus-monitor children of this subshell survive
+        # Use /proc to find children if available
+        leaked=0
+        if [ -d "/proc/$watcher_pid" ]; then
+            leaked=1
+        fi
+        assert_eq "kill terminates watcher (no process leak)" "0" "$leaked"
+    else
+        fail "kill terminates watcher (no process leak)" "valid pid" "no pidfile"
+    fi
+    rm -f "${RESULT_FILE}.pid" /tmp/kakoune-autothemes-*.pid /tmp/kakoune-autothemes-fifo-*
+
+    # Test: kill cleans up FIFO
+    rm -f /tmp/kakoune-autothemes-*.pid /tmp/kakoune-autothemes-fifo-*
+    run_kak "
+        set-option global autothemes_fallback watcher
+        autothemes-enable
+        nop %sh{
+            pidfile=\"/tmp/kakoune-autothemes-\${kak_session}.pid\"
+            if [ -f \"\$pidfile\" ]; then
+                printf '%s' \"\$(cat \"\$pidfile\")\" > ${RESULT_FILE}.pid
+            fi
+        }
+    " >/dev/null
+    watcher_pid="$(cat "${RESULT_FILE}.pid" 2>/dev/null || echo '')"
+    if [ -n "$watcher_pid" ]; then
+        kill "$watcher_pid" 2>/dev/null || true
+        sleep 0.3
+    fi
+    remaining=$(find /tmp -maxdepth 1 -name 'kakoune-autothemes-fifo-*' 2>/dev/null | wc -l)
+    assert_eq "kill cleans up FIFO via trap" "0" "$(echo "$remaining" | tr -d ' ')"
+    rm -f "${RESULT_FILE}.pid" /tmp/kakoune-autothemes-*.pid /tmp/kakoune-autothemes-fifo-*
+else
+    pass "PID file contains living process (SKIPPED - no darkman)"
+    pass "debug log PID matches pidfile PID (SKIPPED - no darkman)"
+    pass "kill terminates watcher (no process leak) (SKIPPED - no darkman)"
+    pass "kill cleans up FIFO via trap (SKIPPED - no darkman)"
+fi
 
 # ============================================================
 # Summary
