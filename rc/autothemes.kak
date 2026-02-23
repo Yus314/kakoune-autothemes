@@ -15,6 +15,23 @@ declare-option -hidden bool autothemes_enabled false
 
 # --- Commands ---
 
+define-command -hidden autothemes-cleanup %{
+    nop %sh{
+        pidfile="/tmp/kakoune-autothemes-${kak_session}.pid"
+        fifopath="/tmp/kakoune-autothemes-fifo-${kak_session}"
+        if [ -f "$pidfile" ]; then
+            pid=$(cat "$pidfile")
+            case "$pid" in
+                ''|*[!0-9]*) ;;
+                *) kill "$pid" 2>/dev/null ;;
+            esac
+            rm -f "$pidfile"
+        fi
+        rm -f "$fifopath"
+        rm -f "/tmp/kakoune-autothemes-throttle-${kak_session}"
+    }
+}
+
 define-command autothemes-enable -docstring 'Enable automatic dark/light theme switching' %{
     evaluate-commands %sh{
         if [ "$kak_opt_autothemes_enabled" = true ]; then
@@ -33,43 +50,25 @@ define-command autothemes-enable -docstring 'Enable automatic dark/light theme s
         root="$kak_opt_autothemes_root"
 
         start_watcher() {
-            case "$(uname)" in
+            platform="$(uname)"
+
+            # Platform-specific: validation and configuration
+            case "$platform" in
                 Darwin)
-                    # Search for the dark-mode-watcher binary
-                    watcher=""
+                    watcher_bin=""
                     for candidate in \
                         "$root/dark-mode-watcher" \
                         "$root/../src/dark-mode-watcher" \
                         "$root/../bin/dark-mode-watcher"; do
                         if [ -x "$candidate" ]; then
-                            watcher="$candidate"
+                            watcher_bin="$candidate"
                             break
                         fi
                     done
-                    if [ -z "$watcher" ]; then
+                    if [ -z "$watcher_bin" ]; then
                         return 1
                     fi
-                    pidfile="/tmp/kakoune-autothemes-${kak_session}.pid"
-                    fifopath="/tmp/kakoune-autothemes-fifo-${kak_session}"
-                    rm -f "$fifopath"
-                    mkfifo -m 600 "$fifopath" || return 1
-                    {
-                        trap 'kill "$watcher_pid" 2>/dev/null; rm -f "$fifopath"; exit 1' TERM
-                        trap 'kill "$watcher_pid" 2>/dev/null; rm -f "$fifopath"' EXIT
-                        "$watcher" > "$fifopath" &
-                        watcher_pid=$!
-                        sleep 0.1
-                        if ! kill -0 "$watcher_pid" 2>/dev/null; then
-                            rm -f "$fifopath"
-                            exit 1
-                        fi
-                        while read -r mode; do
-                            printf "autothemes-apply '%s'\n" "$mode" | kak -p "$kak_session" 2>/dev/null || break
-                        done < "$fifopath"
-                        rm -f "$fifopath"
-                    } </dev/null >/dev/null 2>&1 &
-                    printf '%s\n' "$!" > "$pidfile"
-                    printf 'echo -debug "autothemes: macOS watcher started (pid %s)"\n' "$!"
+                    platform_label="macOS"
                     ;;
                 Linux)
                     if ! command -v dbus-monitor >/dev/null 2>&1; then
@@ -78,36 +77,60 @@ define-command autothemes-enable -docstring 'Enable automatic dark/light theme s
                     if ! command -v darkman >/dev/null 2>&1; then
                         return 1
                     fi
-                    pidfile="/tmp/kakoune-autothemes-${kak_session}.pid"
-                    fifopath="/tmp/kakoune-autothemes-fifo-${kak_session}"
+                    platform_label="dbus-monitor"
+                    ;;
+                *)
+                    return 1
+                    ;;
+            esac
+
+            # Common: FIFO, subshell, PID management
+            pidfile="/tmp/kakoune-autothemes-${kak_session}.pid"
+            fifopath="/tmp/kakoune-autothemes-fifo-${kak_session}"
+            rm -f "$fifopath"
+            mkfifo -m 600 "$fifopath" || return 1
+
+            {
+                trap 'kill "$watcher_pid" 2>/dev/null; rm -f "$fifopath"; exit 1' TERM
+                trap 'kill "$watcher_pid" 2>/dev/null; rm -f "$fifopath"' EXIT
+
+                # Platform-specific: start source process
+                case "$platform" in
+                    Darwin) "$watcher_bin" > "$fifopath" & ;;
+                    Linux)  dbus-monitor --session \
+                                "type='signal',interface='nl.whynothugo.darkman',member='ModeChanged'" \
+                                > "$fifopath" 2>/dev/null & ;;
+                esac
+                watcher_pid=$!
+
+                sleep 0.1
+                if ! kill -0 "$watcher_pid" 2>/dev/null; then
                     rm -f "$fifopath"
-                    mkfifo -m 600 "$fifopath" || return 1
-                    {
-                        trap 'kill "$watcher_pid" 2>/dev/null; rm -f "$fifopath"; exit 1' TERM
-                        trap 'kill "$watcher_pid" 2>/dev/null; rm -f "$fifopath"' EXIT
-                        dbus-monitor --session \
-                            "type='signal',interface='nl.whynothugo.darkman',member='ModeChanged'" > "$fifopath" 2>/dev/null &
-                        watcher_pid=$!
-                        sleep 0.1
-                        if ! kill -0 "$watcher_pid" 2>/dev/null; then
-                            rm -f "$fifopath"
-                            exit 1
-                        fi
+                    exit 1
+                fi
+
+                # Platform-specific: parse output
+                case "$platform" in
+                    Darwin)
+                        while read -r mode; do
+                            printf "autothemes-apply '%s'\n" "$mode" | kak -p "$kak_session" 2>/dev/null || break
+                        done < "$fifopath"
+                        ;;
+                    Linux)
                         while read -r line; do
                             case "$line" in
                                 *'"dark"'*)  printf "autothemes-apply 'dark'\n"  | kak -p "$kak_session" 2>/dev/null || break ;;
                                 *'"light"'*) printf "autothemes-apply 'light'\n" | kak -p "$kak_session" 2>/dev/null || break ;;
                             esac
                         done < "$fifopath"
-                        rm -f "$fifopath"
-                    } </dev/null >/dev/null 2>&1 &
-                    printf '%s\n' "$!" > "$pidfile"
-                    printf 'echo -debug "autothemes: dbus-monitor watcher started (pid %s)"\n' "$!"
-                    ;;
-                *)
-                    return 1
-                    ;;
-            esac
+                        ;;
+                esac
+
+                rm -f "$fifopath"
+            } </dev/null >/dev/null 2>&1 &
+
+            printf '%s\n' "$!" > "$pidfile"
+            printf 'echo -debug "autothemes: %s watcher started (pid %s)"\n' "$platform_label" "$!"
             return 0
         }
 
@@ -130,41 +153,13 @@ define-command autothemes-enable -docstring 'Enable automatic dark/light theme s
     }
 
     # Clean up on session end
-    hook -group autothemes global KakEnd .* %{
-        nop %sh{
-            pidfile="/tmp/kakoune-autothemes-${kak_session}.pid"
-            fifopath="/tmp/kakoune-autothemes-fifo-${kak_session}"
-            if [ -f "$pidfile" ]; then
-                pid=$(cat "$pidfile")
-                case "$pid" in
-                    ''|*[!0-9]*) ;;
-                    *) kill "$pid" 2>/dev/null ;;
-                esac
-                rm -f "$pidfile"
-            fi
-            rm -f "$fifopath"
-            rm -f "/tmp/kakoune-autothemes-throttle-${kak_session}"
-        }
-    }
+    hook -group autothemes global KakEnd .* %{ autothemes-cleanup }
 }
 
 define-command autothemes-disable -docstring 'Disable automatic dark/light theme switching' %{
     set-option global autothemes_enabled false
     remove-hooks global autothemes
-    nop %sh{
-        pidfile="/tmp/kakoune-autothemes-${kak_session}.pid"
-        fifopath="/tmp/kakoune-autothemes-fifo-${kak_session}"
-        if [ -f "$pidfile" ]; then
-            pid=$(cat "$pidfile")
-            case "$pid" in
-                ''|*[!0-9]*) ;;
-                *) kill "$pid" 2>/dev/null ;;
-            esac
-            rm -f "$pidfile"
-        fi
-        rm -f "$fifopath"
-        rm -f "/tmp/kakoune-autothemes-throttle-${kak_session}"
-    }
+    autothemes-cleanup
     echo -debug 'autothemes: disabled'
 }
 
